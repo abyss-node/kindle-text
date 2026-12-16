@@ -6,33 +6,54 @@ One file, standard library only, no Calibre. Useful when you want the words of
 your own library for search, analysis or reading in another tool.
 
 ```
-python kindle_text.py book.azw3                 # text to stdout
-python kindle_text.py book.azw3 -o book.txt     # text to a file
-python kindle_text.py ~/Books -o ~/Books-text   # every book in a folder
+python kindle_text.py book.azw3                    # text to stdout
+python kindle_text.py book.azw3 -o book.txt        # text to a file
+python kindle_text.py ~/Books -o ~/Books-text      # every book in a folder
+python kindle_text.py ~/Books -r -o ~/Books-text   # and in its subfolders
 ```
 
 Or from Python:
 
 ```python
 from kindle_text import extract_file
-text = extract_file("book.azw3")
+text = extract_file("book.azw3")  # raises kindle_text.UnsupportedBook if it will not read it
 ```
 
 ## What it reads
 
-- PalmDOC-compressed and uncompressed books.
+- PalmDOC-compressed, HUFF/CDIC-compressed and uncompressed books.
+- KF8 (AZW3) books: only the book's HTML, not the stylesheets and SVG stored with it.
 - Combination files that hold both a MOBI and a KF8 section: it takes whichever
-  section has more text.
-- UTF-8 and CP1252 books. HTML is reduced to paragraphs.
+  section gives more text.
+- UTF-8 and CP1252 books. HTML is reduced to paragraphs; the `<head>` (title,
+  styles) is dropped.
 
 ## What it refuses
 
 - **DRM-protected books.** It checks the encryption field and skips the book
   with a message. It does not remove DRM and never will.
-- HUFF/CDIC-compressed books, an older Amazon compression this tool does not implement.
-- KFX files, which are a different format altogether.
+- KFX books (a `.kfx` file, or KFX content under another name), a different format.
+- Books with no text, such as scans made only of images.
+- Files that are not MOBI books.
 
-In a folder run, refused books are reported on stderr and the rest still convert.
+## Command line
+
+- Without `-o`, the text goes to stdout, one book after another.
+- With one book file, `-o` names the output file. If it is an existing folder,
+  or ends in a slash, the text goes into that folder instead.
+- With a folder or more than one input, `-o` is always a folder, created if
+  missing. If it is an existing file, nothing is converted.
+- Each book becomes its name with `.txt` in place of the extension
+  (`book.azw3` gives `book.txt`). When two books in one run would get the same
+  name, the later one keeps its full file name (`book.azw3.txt`), with a number
+  added if that is taken too, so no book overwrites another.
+- A folder is read one level deep. Add `-r` (`--recursive`) to include
+  subfolders; every text file still goes straight into the `-o` folder.
+- A skipped book gets one line on stderr. A bad file never stops a folder run.
+
+Exit status: 0 if every book converted, 1 if any book was skipped, 2 for a usage
+error or when no books are found. If the reader closes the pipe early, as `head`
+does, it stops quietly.
 
 ## Tests
 
@@ -40,7 +61,7 @@ In a folder run, refused books are reported on stderr and the rest still convert
 python test_kindle_text.py
 ```
 
-The tests build small synthetic MOBI files in memory, so the repo contains no book text.
+The tests build small synthetic books in memory, so the repo contains no book text.
 
 ## License
 
