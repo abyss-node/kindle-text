@@ -7,6 +7,7 @@ and KFX files: it never removes DRM.
 from __future__ import annotations
 
 import argparse
+import errno
 import html
 import os
 import re
@@ -425,8 +426,18 @@ def _write_stdout(text: str) -> None:
     stream.flush()
 
 
+def _reader_gone(exc: OSError) -> bool:
+    """True when a stdout write failed because the reader closed the pipe.
+
+    POSIX raises BrokenPipeError (EPIPE). Windows raises it only for a write
+    already waiting when the reader closes; a write that starts afterwards
+    fails with EINVAL.
+    """
+    return isinstance(exc, BrokenPipeError) or exc.errno in (errno.EPIPE, errno.EINVAL)
+
+
 def _silence_stdout() -> None:
-    """After a broken pipe, point stdout at devnull so the exit flush is quiet."""
+    """After a failed write, point stdout at devnull so the exit flush is quiet."""
     try:
         fd = sys.stdout.fileno()
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -482,13 +493,6 @@ def main(argv: list[str] | None = None) -> int:
     for book in books:
         try:
             text = extract_file(book)
-            if to_dir:
-                name = _output_name(book, used)
-                (out / name).write_text(text, encoding="utf-8")
-                used.add(name.casefold())
-            elif out:
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(text, encoding="utf-8")
         except BOOK_ERRORS as exc:
             print(f"{book}: skipped: {_one_line(exc)}", file=sys.stderr)
             skipped += 1
@@ -496,9 +500,22 @@ def main(argv: list[str] | None = None) -> int:
         if out is None:
             try:
                 _write_stdout(text)
-            except BrokenPipeError:
+            except OSError as exc:
                 _silence_stdout()
-                return 1 if skipped else 0
+                if _reader_gone(exc):
+                    return 1 if skipped else 0
+                print(f"kindle_text: error: cannot write to stdout: {exc}", file=sys.stderr)
+                return 1
+        else:
+            target = out / _output_name(book, used) if to_dir else out
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            except OSError as exc:
+                print(f"{book}: skipped: cannot write {target}: {exc.strerror or exc}", file=sys.stderr)
+                skipped += 1
+                continue
+            used.add(target.name.casefold())
         converted += 1
     if len(books) > 1:
         print(f"{converted} converted, {skipped} skipped", file=sys.stderr)

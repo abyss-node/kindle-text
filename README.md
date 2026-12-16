@@ -46,8 +46,9 @@ the same way.
 ## Command line
 
 - Without `-o`, the text goes to stdout, one book after another.
-- With one book file, `-o` names the output file. If it is an existing folder,
-  or ends in a slash, the text goes into that folder instead.
+- With one book file, `-o` names the output file, and missing folders on its
+  path are created. If it is an existing folder, or ends in a slash, the text
+  goes into that folder instead.
 - With a folder or more than one input, `-o` is always a folder, created if
   missing. If it is an existing file, that is a usage error and nothing is
   converted.
@@ -61,10 +62,13 @@ the same way.
   (`--recursive`) to include subfolders. Every text file still goes straight
   into the `-o` folder.
 - A skipped book gets one line on stderr. A bad file never stops a folder run.
+  A book whose text file cannot be written is skipped too.
 
 Exit status: 0 if every book converted, 1 if any book was skipped, 2 for a usage
 error or when no books are found. If the reader closes the pipe early, as `head`
-does, it stops quietly.
+does, it stops quietly, with status 0 unless a book was already skipped. If
+stdout fails for another reason, such as a full disk, it stops with one line on
+stderr and status 1.
 
 ## Tests
 

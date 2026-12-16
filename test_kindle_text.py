@@ -1,3 +1,4 @@
+import errno
 import io
 import random
 import struct
@@ -73,15 +74,18 @@ def flows_of(*parts):
 
 
 def build_combination(mobi6_records, kf8_records, kf8_extra=(), kf8_header=None, boundary=b"BOUNDARY",
-                      record0=None):
+                      record0=None, edit_kf8_header=None):
     """A MOBI6 + KF8 file: MOBI6 section, BOUNDARY, KF8 header, KF8 text, KF8 extras.
 
-    EXTH 121 in record 0 names the KF8 header record.
+    EXTH 121 in record 0 names the KF8 header record. `edit_kf8_header`, if
+    given, rewrites the KF8 header's bytes.
     """
     kf8_index = 1 + len(mobi6_records) + 1
     record0 = dict(record0 or {})
     record0.setdefault("exth", {121: struct.pack(">I", kf8_index)})
     header8 = mobi_header(kf8_records, version=8, **(kf8_header or {}))
+    if edit_kf8_header:
+        header8 = edit_kf8_header(header8)
     records = [mobi_header(mobi6_records, **record0), *mobi6_records, boundary, header8, *kf8_records,
                *kf8_extra]
     return build_pdb(records)
@@ -389,6 +393,19 @@ class Kf8Test(unittest.TestCase):
                                      kf8_header=bad)
             self.assertEqual(kt.extract_text(book), "Record 0 text.\n")
 
+    def test_kf8_section_that_raises_falls_back_to_record_0(self):
+        edits = {
+            # claims 40 text records where the file holds 1: IndexError
+            "too many records": lambda h: h[:8] + struct.pack(">H", 40) + h[10:],
+            # cut off inside the MOBI header: struct.error
+            "cut short": lambda h: h[:24],
+        }
+        for name, edit in edits.items():
+            book = build_combination([b"<p>Record 0 text.</p>"], [b"<p>A longer KF8 text than record 0.</p>"],
+                                     edit_kf8_header=edit)
+            with self.subTest(name):
+                self.assertEqual(kt.extract_text(book), "Record 0 text.\n")
+
     def test_kf8_index_past_the_end_falls_back(self):
         book = build_combination([b"<p>Record 0 text.</p>"], [b"<p>x</p>"],
                                  record0={"exth": {121: struct.pack(">I", 999)}})
@@ -505,21 +522,36 @@ class CliTest(unittest.TestCase):
         self.assertTrue(any("f.KFX: skipped: KFX format is not supported" in line for line in lines), run.stderr)
         self.assertNotIn("Traceback", run.stderr)
 
-    def test_unexpected_parse_error_is_a_skip(self):
+    def test_unexpected_errors_are_skips(self):
         self.book("in/a.mobi", "<p>alpha</p>")
         self.book("in/b.mobi", "<p>beta</p>")
+        self.book("in/c.mobi", "<p>gamma</p>")
         real = kt.extract_text
 
         def flaky(data):
             if b"beta" in data:
                 raise IndexError("record 9 is missing")
+            if b"gamma" in data:
+                raise PermissionError(errno.EACCES, "Permission denied")
             return real(data)
 
         with mock.patch.object(kt, "extract_text", flaky), redirect_stderr(io.StringIO()) as err:
             code = kt.main([str(self.tmp / "in"), "-o", str(self.tmp / "out")])
         self.assertEqual(code, 1)
         self.assertIn("b.mobi: skipped: unreadable (IndexError: record 9 is missing)", err.getvalue())
+        self.assertIn("c.mobi: skipped: unreadable (PermissionError: [Errno 13] Permission denied)",
+                      err.getvalue())
         self.assertTrue((self.tmp / "out" / "a.txt").exists())
+
+    def test_output_that_cannot_be_written_is_a_skip(self):
+        self.book("in/a.mobi", "<p>alpha</p>")
+        self.book("in/b.mobi", "<p>beta</p>")
+        (self.tmp / "out" / "a.txt").mkdir(parents=True)  # a folder where a.txt should go
+        run = run_cli(self.tmp / "in", "-o", self.tmp / "out")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("a.mobi: skipped: cannot write ", run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual((self.tmp / "out" / "b.txt").read_text(encoding="utf-8"), "beta\n")
 
     def test_no_books_found_is_exit_2(self):
         (self.tmp / "empty").mkdir()
@@ -541,9 +573,9 @@ class CliTest(unittest.TestCase):
 
     def test_single_book_to_named_file(self):
         book = self.book("in/a.mobi", "<p>alpha</p>")
-        run = run_cli(book, "-o", self.tmp / "named.txt")
+        run = run_cli(book, "-o", self.tmp / "new" / "named.txt")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual((self.tmp / "named.txt").read_text(encoding="utf-8"), "alpha\n")
+        self.assertEqual((self.tmp / "new" / "named.txt").read_text(encoding="utf-8"), "alpha\n")
 
     def test_single_book_into_existing_folder(self):
         book = self.book("in/a.mobi", "<p>alpha</p>")
@@ -619,13 +651,55 @@ class CliTest(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=60), 0, err)
         self.assertNotIn("Traceback", err)
 
-    def test_broken_pipe_returns_0(self):
-        class ClosedPipe(io.StringIO):
-            def write(self, text):
-                raise BrokenPipeError(32, "Broken pipe")
+    def test_reader_closing_between_books_is_quiet(self):
+        # The second book takes a moment to decompress (one Python step per
+        # byte), so the reader has closed the pipe before its text is written.
+        # On Windows that write fails with EINVAL, not BrokenPipeError.
+        self.book("in/a.mobi", "<p>alpha</p>")
+        slow = build_mobi([b"<p>beta</p>" + b" " * 3_000_000], compression=2)
+        (self.tmp / "in" / "b.mobi").write_bytes(slow)
+        self.book("in/c.mobi", "<p>gamma</p>")
+        proc = subprocess.Popen([sys.executable, SCRIPT, str(self.tmp / "in")], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        self.assertEqual(proc.stdout.read(5), b"alpha")
+        proc.stdout.close()
+        err = proc.stderr.read().decode("utf-8", "replace")
+        proc.stderr.close()
+        self.assertEqual(proc.wait(timeout=60), 0, err)
+        self.assertEqual(err, "")
 
-        with mock.patch.object(sys, "stdout", ClosedPipe()):
-            self.assertEqual(kt.main([str(self.book("a.mobi"))]), 0)
+    def test_closed_pipe_errors_return_0(self):
+        # BrokenPipeError, and the EINVAL Windows raises for a write that
+        # starts after the reader has gone.
+        class GoneAfterFirstBook(io.StringIO):
+            def __init__(self, exc):
+                super().__init__()
+                self.exc = exc
+
+            def write(self, text):
+                if self.getvalue():
+                    raise self.exc
+                return super().write(text)
+
+        self.book("in/a.mobi", "<p>alpha</p>")
+        self.book("in/b.mobi", "<p>beta</p>")
+        for exc in (BrokenPipeError(errno.EPIPE, "Broken pipe"), OSError(errno.EINVAL, "Invalid argument")):
+            stdout = GoneAfterFirstBook(exc)
+            with self.subTest(exc=exc), mock.patch.object(sys, "stdout", stdout), \
+                    redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(kt.main([str(self.tmp / "in")]), 0)
+                self.assertEqual(stdout.getvalue(), "alpha\n")
+                self.assertEqual(err.getvalue(), "")
+
+    def test_other_stdout_error_is_one_line_and_exit_1(self):
+        class DiskFull(io.StringIO):
+            def write(self, text):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(sys, "stdout", DiskFull()), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(kt.main([str(self.book("a.mobi"))]), 1)
+        self.assertEqual(err.getvalue(),
+                         "kindle_text: error: cannot write to stdout: [Errno 28] No space left on device\n")
 
 
 if __name__ == "__main__":
