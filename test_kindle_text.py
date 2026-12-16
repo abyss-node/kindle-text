@@ -271,6 +271,14 @@ class EncodingTest(unittest.TestCase):
         book = build_mobi([b"<p>caf\xe9 \x93quoted\x94 \x96 dash</p>"], codepage=1252)
         self.assertEqual(kt.extract_text(book), "café “quoted” – dash\n")
 
+    def test_plain_palmdoc_file_is_plain_text(self):
+        # A TEXtREAd record 0 is only the 16-byte PalmDOC header; offset 12
+        # holds the reading position (here 70000), not an encryption type.
+        text = b"Line one\r\nLine two & <three>\n\n\n\nPara two"
+        record0 = struct.pack(">HHIHHI", 1, 0, len(text), 1, 4096, 70000)
+        book = build_pdb([record0, text], kind=b"TEXtREAd")
+        self.assertEqual(kt.extract_text(book), "Line one\nLine two & <three>\n\nPara two\n")
+
 
 class HtmlTest(unittest.TestCase):
     def test_uncompressed_book_html_is_stripped(self):
@@ -299,6 +307,17 @@ class HtmlTest(unittest.TestCase):
         markup = "<html><body><p>Words</p></body></html>p.calibre { margin: 0; }\n.c2 { font-weight: bold }"
         self.assertEqual(kt.html_to_text(markup), "Words\n")
 
+    def test_line_breaks_in_markup_are_spaces(self):
+        # As in a browser: only block tags break lines; source line breaks are spaces.
+        markup = ('<p>See <a href="#n1">the note</a>\n, then\n   read\ton.</p>\n'
+                  '<p>\n  Next\r\nparagraph &amp;\u00a0more.</p><p>Tags <i> </i> between.</p>')
+        self.assertEqual(kt.html_to_text(markup),
+                         "See the note , then read on.\nNext paragraph &\u00a0more.\nTags between.\n")
+
+    def test_pre_keeps_its_lines(self):
+        markup = "<p>Code:</p><pre>def f():\n    return  1</pre>\nthen <p>After.</p>"
+        self.assertEqual(kt.html_to_text(markup), "Code:\ndef f():\n    return  1\nthen\nAfter.\n")
+
 
 class Kf8Test(unittest.TestCase):
     HTML = (b'<html><head><title>Book Title</title></head>'
@@ -317,6 +336,13 @@ class Kf8Test(unittest.TestCase):
         for fdst in (b"FDST" + struct.pack(">II", 9999, 1), b"FDST" + struct.pack(">II", 12, 0)):
             book = build_mobi([raw], extra_records=[fdst], version=8, fdst=2)
             self.assertEqual(kt.extract_text(book), "The KF8 text is the longer one.SVG flow\n")
+
+    def test_mobi6_section_ignores_fdst(self):
+        # In a MOBI6 header the field at 0xC0 holds content record numbers, not an FDST index.
+        text = b"<p>First part.</p><p>Second part of a MOBI6 book.</p>"
+        fdst = fdst_record([(0, 18), (18, len(text))])
+        book = build_mobi([text], extra_records=[fdst], version=6, fdst=2)
+        self.assertEqual(kt.extract_text(book), "First part.\nSecond part of a MOBI6 book.\n")
 
     def test_kf8_without_fdst_keeps_all_but_css_tail(self):
         book = build_mobi([self.HTML + self.CSS], version=8)
@@ -399,7 +425,26 @@ class RefusalTest(unittest.TestCase):
     def test_unknown_compression_is_refused(self):
         self.assertRefused(build_mobi([b"<p>x</p>"], compression=99), "unknown compression")
 
-    def test_damaged_books_raise_only_book_errors(self):
+    def test_truncated_file_is_refused_as_damaged(self):
+        # The README promises UnsupportedBook, not a parser error, for a damaged file.
+        book = build_mobi([b"<p>hello there</p>"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for cut, reason in ((80, "truncated record table"), (100, "runs past the end"),
+                                (200, "runs past the end")):
+                path = Path(tmp) / f"cut{cut}.azw3"
+                path.write_bytes(book[:cut])
+                with self.subTest(cut=cut), self.assertRaises(kt.UnsupportedBook) as ctx:
+                    kt.extract_file(path)
+                self.assertIn(reason, str(ctx.exception))
+
+    def test_parse_error_becomes_unsupported_book(self):
+        # Record 0 says two text records; the file has one.
+        book = build_pdb([mobi_header([b"<p>a</p>", b"<p>b</p>"]), b"<p>a</p>"])
+        self.assertRefused(book, "damaged file (IndexError: record 2 is missing)")
+        # Record 0 too short to hold the PalmDOC header.
+        self.assertRefused(build_pdb([b"\0\x01\0\0", b"<p>x</p>"]), "damaged file (struct.error:")
+
+    def test_damaged_books_raise_only_unsupported_book(self):
         rng = random.Random(1)
         raw, fdst = flows_of(Kf8Test.HTML, Kf8Test.SVG)
         books = [
@@ -417,7 +462,7 @@ class RefusalTest(unittest.TestCase):
             for case in cases:
                 try:
                     kt.extract_text(case)
-                except kt.BOOK_ERRORS:
+                except kt.UnsupportedBook:
                     pass
 
 
@@ -486,6 +531,13 @@ class CliTest(unittest.TestCase):
         run = run_cli(self.tmp / "nope.mobi")
         self.assertEqual(run.returncode, 2)
         self.assertNotIn("Traceback", run.stderr)
+
+    def test_missing_input_among_books_converts_nothing(self):
+        book = self.book("in/a.mobi", "<p>alpha</p>")
+        run = run_cli(book, self.tmp / "nope.mobi", "-o", self.tmp / "out")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("nope.mobi: no such file or directory", run.stderr)
+        self.assertFalse((self.tmp / "out").exists())
 
     def test_single_book_to_named_file(self):
         book = self.book("in/a.mobi", "<p>alpha</p>")

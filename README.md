@@ -16,8 +16,13 @@ Or from Python:
 
 ```python
 from kindle_text import extract_file
-text = extract_file("book.azw3")  # raises kindle_text.UnsupportedBook if it will not read it
+text = extract_file("book.azw3")
 ```
+
+`extract_file` raises `kindle_text.UnsupportedBook` for any book it will not
+read (DRM, KFX, no text, a damaged file), and `OSError` if the file cannot be
+opened. `extract_text(data)` takes a book's bytes and raises `UnsupportedBook`
+the same way.
 
 ## What it reads
 
@@ -25,8 +30,10 @@ text = extract_file("book.azw3")  # raises kindle_text.UnsupportedBook if it wil
 - KF8 (AZW3) books: only the book's HTML, not the stylesheets and SVG stored with it.
 - Combination files that hold both a MOBI and a KF8 section: it takes whichever
   section gives more text.
-- UTF-8 and CP1252 books. HTML is reduced to paragraphs; the `<head>` (title,
-  styles) is dropped.
+- UTF-8 and CP1252 books. HTML is reduced to one line per paragraph: as in a
+  browser, a line break in the source is only a space, `<pre>` keeps its lines,
+  and the `<head>` (title, styles) is dropped.
+- Plain PalmDOC (`TEXtREAd`) files, as plain text.
 
 ## What it refuses
 
@@ -34,7 +41,7 @@ text = extract_file("book.azw3")  # raises kindle_text.UnsupportedBook if it wil
   with a message. It does not remove DRM and never will.
 - KFX books (a `.kfx` file, or KFX content under another name), a different format.
 - Books with no text, such as scans made only of images.
-- Files that are not MOBI books.
+- Files that are not MOBI books, and damaged or truncated ones.
 
 ## Command line
 
@@ -42,13 +49,17 @@ text = extract_file("book.azw3")  # raises kindle_text.UnsupportedBook if it wil
 - With one book file, `-o` names the output file. If it is an existing folder,
   or ends in a slash, the text goes into that folder instead.
 - With a folder or more than one input, `-o` is always a folder, created if
-  missing. If it is an existing file, nothing is converted.
+  missing. If it is an existing file, that is a usage error and nothing is
+  converted.
+- An input that does not exist is a usage error too, and nothing is converted.
 - Each book becomes its name with `.txt` in place of the extension
   (`book.azw3` gives `book.txt`). When two books in one run would get the same
   name, the later one keeps its full file name (`book.azw3.txt`), with a number
   added if that is taken too, so no book overwrites another.
-- A folder is read one level deep. Add `-r` (`--recursive`) to include
-  subfolders; every text file still goes straight into the `-o` folder.
+- In a folder it reads the `.mobi`, `.azw`, `.azw3` and `.prc` files, and
+  reports `.kfx` files as skipped. It reads one level deep; add `-r`
+  (`--recursive`) to include subfolders. Every text file still goes straight
+  into the `-o` folder.
 - A skipped book gets one line on stderr. A bad file never stops a folder run.
 
 Exit status: 0 if every book converted, 1 if any book was skipped, 2 for a usage

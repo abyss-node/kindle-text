@@ -30,12 +30,15 @@ HUFF_MAX_OUTPUT = 1 << 20
 
 
 class UnsupportedBook(Exception):
-    """The book cannot be read: DRM, an unsupported format, or no text in it."""
+    """The book cannot be read: DRM, an unsupported format, no text, or a damaged file."""
 
 
-# Everything a malformed book can raise while being parsed. The CLI reports
-# these as a skipped book instead of aborting a folder run.
-BOOK_ERRORS = (UnsupportedBook, IndexError, struct.error, ValueError, OSError)
+# What parsing a damaged book can raise; extract_text reports these as
+# UnsupportedBook.
+PARSE_ERRORS = (IndexError, struct.error, ValueError)
+# Everything one book can raise. The CLI reports these as a skipped book
+# instead of aborting a folder run.
+BOOK_ERRORS = (UnsupportedBook, OSError) + PARSE_ERRORS
 
 
 def palmdoc_decompress(data: bytes) -> bytes:
@@ -169,7 +172,10 @@ class _Pdb:
         if len(data) < 78 or data[60:68] not in PDB_TYPES:
             raise UnsupportedBook("not a MOBI/AZW file")
         self.data = data
+        self.kind = data[60:68]
         count = struct.unpack_from(">H", data, 76)[0]
+        if len(data) < 78 + 8 * count:
+            raise UnsupportedBook("damaged file (truncated record table)")
         self.offsets = [struct.unpack_from(">I", data, 78 + 8 * i)[0] for i in range(count)]
         self.offsets.append(len(data))
 
@@ -179,6 +185,8 @@ class _Pdb:
     def record(self, i: int) -> bytes:
         if not 0 <= i < len(self):
             raise IndexError(f"record {i} is missing")
+        if max(self.offsets[i], self.offsets[i + 1]) > len(self.data):
+            raise UnsupportedBook(f"damaged file (record {i} runs past the end; truncated?)")
         return self.data[self.offsets[i]:self.offsets[i + 1]]
 
 
@@ -198,7 +206,9 @@ def _section_markup(pdb: _Pdb, first: int) -> str:
     header = pdb.record(first)
     compression = _u16(header, 0)
     text_records = _u16(header, 8)
-    if _u16(header, 12) != 0:
+    # Offset 12 is the encryption type in a MOBI book; a plain PalmDOC
+    # (TEXtREAd) file keeps its reading position there and has no DRM.
+    if pdb.kind == b"BOOKMOBI" and _u16(header, 12) != 0:
         raise UnsupportedBook("DRM-protected; this tool only reads DRM-free books")
     flags, codepage, version = 0, 1252, 0
     if header[16:20] == b"MOBI":
@@ -299,39 +309,79 @@ def _drop_css_tail(markup: str) -> str:
     return markup[:match.end()]
 
 
-def html_to_text(markup: str) -> str:
-    text = _drop_css_tail(markup)
-    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
-    text = re.sub(r"<head\b[^>]*>.*?</head\s*>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.S | re.I)
-    text = re.sub(r"<(?:p|br|div|h[1-6]|li|tr|blockquote|mbp:pagebreak)\b[^>]*>", "\n", text, flags=re.I)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+_BLOCK_TAGS = re.compile(r"<(?:p|br|div|h[1-6]|li|tr|blockquote|pre|mbp:pagebreak)\b[^>]*>", re.I)
+_PRE_BLOCKS = re.compile(r"(<pre\b[^>]*>.*?</pre\s*>)", re.S | re.I)
+
+
+def _tidy(text: str) -> str:
+    """Unix line ends, no trailing spaces, at most one blank line in a row."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
     return text + "\n" if text else ""
 
 
-def extract_text(data: bytes) -> str:
-    """Return the plain text of a DRM-free MOBI/AZW/AZW3 book given as bytes."""
+def html_to_text(markup: str) -> str:
+    text = _drop_css_tail(markup)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"<head\b[^>]*>.*?</head\s*>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.S | re.I)
+    parts = _PRE_BLOCKS.split(text)
+    for i, part in enumerate(parts):
+        if i % 2:
+            # A <pre> block keeps its own spacing and line breaks.
+            parts[i] = re.sub(r"<[^>]+>", "", _BLOCK_TAGS.sub("\n", part)) + "\n"
+            continue
+        # Elsewhere a line break in the markup is only a space, as in a
+        # browser; block tags make the line breaks.
+        part = re.sub(r"[ \t\n\r\f]+", " ", part)
+        part = re.sub(r"<[^>]+>", "", _BLOCK_TAGS.sub("\n", part))
+        part = re.sub(r" *\n *", "\n", re.sub(r" {2,}", " ", part))
+        parts[i] = part.lstrip(" ") if i else part
+    return _tidy(html.unescape("".join(parts)))
+
+
+def _extract_text(data: bytes) -> str:
     if data.startswith(KFX_MAGICS):
         raise UnsupportedBook("KFX format is not supported")
     pdb = _Pdb(data)
-    text = html_to_text(_section_markup(pdb, 0))
-    # A broken KF8 section never costs the book: record 0's text stands.
-    try:
-        kf8 = _kf8_header_index(pdb, pdb.record(0))
-        kf8_text = "" if kf8 is None else html_to_text(_section_markup(pdb, kf8))
-    except BOOK_ERRORS:
-        kf8_text = ""
-    if len(kf8_text) > len(text):
-        text = kf8_text
+    if pdb.kind == b"TEXtREAd":
+        # A plain PalmDOC file holds plain text, not HTML.
+        text = _tidy(_section_markup(pdb, 0))
+    else:
+        text = html_to_text(_section_markup(pdb, 0))
+        # A broken KF8 section never costs the book: record 0's text stands.
+        try:
+            kf8 = _kf8_header_index(pdb, pdb.record(0))
+            kf8_text = "" if kf8 is None else html_to_text(_section_markup(pdb, kf8))
+        except (UnsupportedBook,) + PARSE_ERRORS:
+            kf8_text = ""
+        if len(kf8_text) > len(text):
+            text = kf8_text
     if not text:
         raise UnsupportedBook("no text (image-only book?)")
     return text
 
 
+def extract_text(data: bytes) -> str:
+    """Return the plain text of a DRM-free MOBI/AZW/AZW3 book given as bytes.
+
+    Raises UnsupportedBook for any book it cannot read: DRM, KFX, no text, or
+    a damaged file.
+    """
+    try:
+        return _extract_text(data)
+    except PARSE_ERRORS as exc:
+        name = "struct.error" if isinstance(exc, struct.error) else type(exc).__name__
+        raise UnsupportedBook(f"damaged file ({name}: {exc})") from exc
+
+
 def extract_file(path: str | Path) -> str:
+    """Return the plain text of the book file at `path`.
+
+    Raises UnsupportedBook as extract_text does, and OSError if the file
+    cannot be read.
+    """
     path = Path(path)
     if path.suffix.lower() == KFX_SUFFIX:
         raise UnsupportedBook("KFX format is not supported")
